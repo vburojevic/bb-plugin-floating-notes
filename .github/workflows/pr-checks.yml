@@ -51,6 +51,10 @@ jobs:
             const pull_number = context.payload.pull_request.number;
             // Read the PR fresh, so a re-run sees the current description and labels.
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number });
+            if (pr.user?.login === "dependabot[bot]") {
+              core.info("Dependabot writes its own description, so this check does not apply.");
+              return;
+            }
             const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number, per_page: 100 });
 
             const patterns = (text) => (text ?? "").split("\n").map((s) => s.trim()).filter((s) => s && !s.startsWith("#"));

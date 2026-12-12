@@ -1,0 +1,14 @@
+# Keeps the GitHub Actions in .github/workflows current, one grouped PR a week.
+# npm dependencies are left alone: `bb plugin types` pins the SDK and the
+# packages bb shims at runtime, and CI's SDK pins job says when to re-pin.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
