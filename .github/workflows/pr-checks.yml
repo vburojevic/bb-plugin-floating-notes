@@ -1,0 +1,143 @@
+# Checks the pull request description: a filled-in Summary, and before/after
+# screenshots whenever the PR changes something people see.
+# Runs on pull_request, never pull_request_target, so a PR from a fork only
+# ever gets a read-only token. Editing the description or a label re-runs it.
+name: PR checks
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  # A change to any of these paths needs before/after screenshots. Globs, one per line.
+  VISUAL_PATHS: |
+    **/*.tsx
+    **/*.css
+    components/**
+    assets/**
+  # Never visual, even when a pattern above matches.
+  IGNORED_PATHS: |
+    .github/**
+    .claude/**
+    **/*.md
+    docs/**
+    skills/**
+    scripts/**
+    test/**
+    tests/**
+    **/*.test.*
+  # A PR with this label skips the screenshot check.
+  NO_VISUAL_CHANGE_LABEL: no-visual-change
+
+jobs:
+  description:
+    name: PR description
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the Summary and the before/after screenshots
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pull_number = context.payload.pull_request.number;
+            // Read the PR fresh, so a re-run sees the current description and labels.
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number });
+            const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number, per_page: 100 });
+
+            const patterns = (text) => (text ?? "").split("\n").map((s) => s.trim()).filter((s) => s && !s.startsWith("#"));
+            const globToRegExp = (glob) => {
+              let re = "";
+              for (let i = 0; i < glob.length; i++) {
+                const c = glob[i];
+                if (c === "*" && glob[i + 1] === "*") {
+                  if (glob[i + 2] === "/") { re += "(?:.*/)?"; i += 2; } else { re += ".*"; i += 1; }
+                } else if (c === "*") re += "[^/]*";
+                else if (c === "?") re += "[^/]";
+                else re += c.replace(/[.+^$(){}|[\]\\]/g, "\\$&");
+              }
+              return new RegExp(`^${re}$`);
+            };
+            const visual = patterns(process.env.VISUAL_PATHS).map(globToRegExp);
+            const ignored = patterns(process.env.IGNORED_PATHS).map(globToRegExp);
+            const isVisual = (path) => visual.some((r) => r.test(path)) && !ignored.some((r) => r.test(path));
+            const visualFiles = [...new Set(files.flatMap((f) => [f.filename, f.previous_filename]).filter(Boolean).filter(isVisual))];
+
+            const body = (pr.body ?? "").replace(/\r\n/g, "\n").replace(/<!--[\s\S]*?-->/g, "");
+            const section = (title) => {
+              const escaped = title.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+              const match = new RegExp(`^##[ \\t]+${escaped}[ \\t]*$`, "im").exec(body);
+              if (!match) return null;
+              const rest = body.slice(match.index + match[0].length);
+              const next = rest.search(/^##?[ \t]/m);
+              return next === -1 ? rest : rest.slice(0, next);
+            };
+            const problems = [];
+
+            // 1. Summary: real text, not only the template's "Closes #" line.
+            const summary = section("Summary");
+            const summaryText = (summary ?? "")
+              .split("\n")
+              .filter((line) => !/^\s*(?:closes|fixes|resolves)\b[\s#\d]*$/i.test(line))
+              .join("\n");
+            if (summary === null) {
+              problems.push('The description has no "## Summary" section. Add one at the top with what changed and why, in a sentence or two.');
+            } else if (!/[A-Za-z0-9]/.test(summaryText)) {
+              problems.push('The Summary is still empty. Under "## Summary", write what changed and why, in a sentence or two (the "Closes #" line alone does not count).');
+            }
+
+            // 2. Before/after screenshots, when a visual path changed.
+            const label = process.env.NO_VISUAL_CHANGE_LABEL;
+            // Counts images and videos: ![alt](url), <img>, <video>, or a bare upload URL (GitHub shows it as a video).
+            const countMedia = (text) => {
+              let n = 0;
+              const rest = (text ?? "").replace(/!\[[^\]]*\]\([^)]*\)|<(?:img|video)\b[^>]*>?/gi, () => (n++, " "));
+              return n + (rest.match(/https:\/\/github\.com\/user-attachments\/(?:assets|files)\/|https:\/\/(?:private-)?user-images\.githubusercontent\.com\//gi) ?? []).length;
+            };
+            const hasMedia = (text) => countMedia(text) > 0;
+            if (visualFiles.length === 0) {
+              core.info("No visual path changed, so no screenshots are needed.");
+            } else if (/^\s*[-*]\s*\[[xX]\]\s*\**\s*No visible change/im.test(body)) {
+              core.info(`"No visible change" is ticked, so no screenshots are needed for: ${visualFiles.join(", ")}`);
+            } else if (pr.labels.some((l) => l.name === label)) {
+              core.info(`The "${label}" label is set, so no screenshots are needed for: ${visualFiles.join(", ")}`);
+            } else {
+              const beforeAfter = section("Before / After") ?? "";
+              const rows = beforeAfter
+                .split("\n")
+                .filter((line) => line.trim().startsWith("|"))
+                .map((line) => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|"));
+              let before = rows.some((cells) => cells.length >= 2 && hasMedia(cells[0]));
+              let after = rows.some((cells) => cells.length >= 2 && hasMedia(cells[1]));
+              // GitHub sometimes drops an upload onto its own line, outside the table.
+              // Media outside the columns fill the missing column(s): one for one, two for both.
+              const inColumns = rows.filter((cells) => cells.length >= 2).reduce((n, cells) => n + countMedia(cells.join("|")), 0);
+              if (!(before && after) && countMedia(beforeAfter) - inColumns >= (before || after ? 1 : 2)) {
+                before = after = true;
+              }
+              if (before && after) {
+                core.info("Before and After both have a screenshot or recording.");
+              } else {
+                const missing = [!before && "Before", !after && "After"].filter(Boolean);
+                problems.push(
+                  `This PR changes files that affect what people see in bb:\n${visualFiles.map((f) => `  - ${f}`).join("\n")}\n` +
+                  `The ${missing.join(" and ")} ${missing.length > 1 ? "columns" : "column"} of the "## Before / After" table ${missing.length > 1 ? "have" : "has"} no screenshot or recording yet. ` +
+                  "Edit the PR description and drag an image or a video from your computer into each column: the old look under Before, the new look under After. " +
+                  `If nothing visible changed, tick "- [x] No visible change" under the table, or add the "${label}" label. ` +
+                  "Saving the description re-runs this check; no push needed."
+                );
+              }
+            }
+
+            if (problems.length > 0) {
+              await core.summary.addHeading("PR description needs work", 3).addList(problems).write();
+              core.setFailed(problems.join("\n\n"));
+            }

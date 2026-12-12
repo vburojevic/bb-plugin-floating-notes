@@ -1,0 +1,72 @@
+# Checks every push to main and every pull request. This repo is public, so
+# GitHub's standard ubuntu-latest runner costs nothing. No secrets.
+# The bb CLI comes from bb-app, bb's public npm package, so the runner builds
+# the plugin with `bb plugin build` just as bb does when it installs it.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # bb-app version that provides `bb plugin build`; latest is what people install.
+  BB_APP_VERSION: latest
+
+jobs:
+  check:
+    name: Check (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22", "24"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - name: Install
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Test
+        run: npm test
+      - name: Install the bb CLI
+        run: npm install --global "bb-app@${BB_APP_VERSION}" --ignore-scripts --no-audit --no-fund && bb --version
+      - name: Build the plugin
+        run: bb plugin build .
+
+  # bb installs a plugin from git without devDependencies, then builds it.
+  # This job does the same from the tracked files only, so a runtime import
+  # of a devDependency (or of an untracked file) fails here, not for users.
+  production-install:
+    name: Production install
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Export the tracked files
+        run: |
+          mkdir -p "$RUNNER_TEMP/plugin"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/plugin"
+      - name: Install runtime dependencies only
+        working-directory: ${{ runner.temp }}/plugin
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+      - name: Install the bb CLI
+        run: npm install --global "bb-app@${BB_APP_VERSION}" --ignore-scripts --no-audit --no-fund && bb --version
+      - name: Build the plugin
+        working-directory: ${{ runner.temp }}/plugin
+        run: bb plugin build .
