@@ -46,6 +46,23 @@ jobs:
       - name: Build the plugin
         run: bb plugin build .
 
+  # Whether the @get-bb/plugin-sdk pin and the shimmed type packages match what
+  # the latest bb ships. Not a required check: a new bb release turns it red
+  # until `bb plugin types` re-pins, without blocking unrelated pull requests.
+  sdk-pins:
+    name: SDK pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Install the bb CLI
+        run: npm install --global "bb-app@${BB_APP_VERSION}" --ignore-scripts --no-audit --no-fund && bb --version
+      - name: Check the SDK pins
+        run: bb plugin types --check .
+
   # bb installs a plugin from git without devDependencies, then builds it.
   # This job does the same from the tracked files only, so a runtime import
   # of a devDependency (or of an untracked file) fails here, not for users.
